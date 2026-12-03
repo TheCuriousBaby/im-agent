@@ -1,5 +1,5 @@
 // 主进程入口：装配设置、模型、引擎、调度、窗口与本机 API，并把状态事件广播给所有窗口。
-import { app, clipboard, globalShortcut, nativeImage, session } from 'electron'
+import { app, clipboard, globalShortcut, nativeImage, screen, session } from 'electron'
 import { join } from 'node:path'
 import { EVENTS } from '../shared/ipc'
 import { toPublicSettings } from '../shared/settings'
@@ -9,10 +9,15 @@ import { UsageMeter } from './ai/usageMeter'
 import { LocalApi } from './api/localApi'
 import { ReplyBrain } from './brain/replyBrain'
 import { captureWindowFrame } from './capture/screenshot'
-import { focusWindow, getForegroundWindow, getWindowInfo } from './capture/windowProbe'
+import { focusWindow, getForegroundWindow, getWindowInfo, listWindows } from './capture/windowProbe'
 import { Engine } from './engine/engine'
+import { HidInputBackend } from './executor/hidBackend'
 import { RobotInputBackend } from './executor/inputBackend'
-import { InputController } from './executor/inputController'
+import { InputController, writeClipboardFile } from './executor/inputController'
+import { RoutingInputBackend } from './executor/routingBackend'
+import { findModulePort, openSerialLink } from './executor/serialLink'
+import { TaskFiles } from './executor/taskFiles'
+import { ExecutorBinder } from './executorBinder'
 import { registerIpc } from './ipc/register'
 import { logger, onLog } from './logger'
 import { ProfileExtractor } from './profile/profileExtractor'
@@ -20,6 +25,7 @@ import { ProfileStore } from './profile/profileStore'
 import { LocalScheduler } from './scheduler/localScheduler'
 import { WsTaskSource } from './scheduler/remote/wsTaskSource'
 import type { TaskSource } from './scheduler/taskSource'
+import { TaskStore } from './scheduler/taskStore'
 import { SettingsStore } from './settings/settingsStore'
 import { VlmVision } from './vision/vlmVision'
 import { TargetSelection } from './windows/targetSelection'
@@ -57,12 +63,33 @@ function bootstrap(): void {
   const windows = new WindowManager(rendererEntry)
   const target = new TargetSelection()
 
-  const backend = new RobotInputBackend()
+  const hid = new HidInputBackend({
+    connect: () => openSerialLink(settings.get().input.hardware.port),
+    // HID 绝对坐标只覆盖主屏；点位与光标都用屏幕物理像素，与截图坐标系一致
+    screen: () => screen.dipToScreenRect(null, screen.getPrimaryDisplay().bounds),
+    cursor: () => screen.dipToScreenPoint(screen.getCursorScreenPoint()),
+    ack: () => settings.get().input.hardware.ack
+  })
+  // 自动模式的探测：找到模组串口，并且模组里的程序对 ping 有回应
+  const probeHardware = async (): Promise<boolean> => {
+    try {
+      if (!settings.get().input.hardware.port.trim() && !(await findModulePort())) return false
+      await hid.ping()
+      return true
+    } catch {
+      return false
+    }
+  }
+  const backend = new RoutingInputBackend(new RobotInputBackend(), hid, () => settings.get().input.backend, {
+    probe: probeHardware,
+    onSwitch: (kind, reason) => logger.info(`键鼠输入切换为${kind === 'hardware' ? '硬件 HID 模组' : '软件模拟'}：${reason}`)
+  })
   const input = new InputController(
     backend,
     {
       readText: () => clipboard.readText(),
       writeText: (text) => clipboard.writeText(text),
+      writeFileFromPath: writeClipboardFile,
       writeImageFromPath: (path) => {
         const image = nativeImage.createFromPath(path)
         if (image.isEmpty()) throw new Error(`无法读取图片：${path}`)
@@ -75,7 +102,6 @@ function bootstrap(): void {
   const scheduler = new LocalScheduler(join(userData, 'tasks.json'))
   const remote = new WsTaskSource(() => ({ url: settings.get().remote.wsUrl, token: settings.get().remote.token }))
   const sources: TaskSource[] = [scheduler, remote]
-  const taskSources = new Map<string, string>()
 
   const engine = new Engine({
     settings: () => settings.get(),
@@ -86,22 +112,20 @@ function bootstrap(): void {
     input,
     profiles,
     extractor,
-    reportTask: (report: TaskReport) => {
-      const sourceId = taskSources.get(report.taskId)
-      for (const source of sources) {
-        if (source.id === sourceId) void source.report?.(report)
-      }
-      if (report.status === 'succeeded' || report.status === 'failed' || report.status === 'cancelled') {
-        taskSources.delete(report.taskId)
-      }
-    },
-    onStatus: (status) => windows.broadcast(EVENTS.engineStatus, status)
+    store: new TaskStore(userData),
+    files: new TaskFiles(userData),
+    reportTask: (report, sourceId) => { void sources.find((source) => source.id === sourceId)?.report?.(report) },
+    onStatus: (status) => {
+      if (status.phase === 'STARTING') binder.stop()
+      windows.broadcast(EVENTS.engineStatus, status)
+    }
   })
 
-  const submit = (task: TaskMessage): void => {
-    taskSources.set(task.id, task.source)
-    engine.submitTask(task)
-  }
+  const binder: ExecutorBinder = new ExecutorBinder(listWindows, () => engine.status().running, (selected) => {
+    target.set(selected)
+    engine.start(selected)
+  })
+  const submit = (task: TaskMessage): TaskReport | undefined => engine.submitTask(task)
   const api = new LocalApi(engine, submit)
 
   const applyConfig = (): void => {
@@ -111,10 +135,34 @@ function bootstrap(): void {
     if (s.remote.enabled) remote.start({ submit })
   }
 
+  engine.restoreTasks()
   scheduler.start({ submit })
   applyConfig()
-  settings.onChange(() => {
+  let binding = settings.get().engine
+  const bind = (): void => {
+    void binder.apply(binding).catch((error: Error) => logger.error(`自动绑定窗口失败：${error.message}`))
+  }
+  bind()
+  let hidPort = settings.get().input.hardware.port
+  let inputMode = settings.get().input.backend
+  settings.onChange((s) => {
+    if (binding.mode !== s.engine.mode || binding.targetTitle !== s.engine.targetTitle) {
+      binding = s.engine
+      engine.applyMode()
+      bind()
+    }
     applyConfig()
+    const { port } = settings.get().input.hardware
+    const mode = settings.get().input.backend
+    const portChanged = port !== hidPort
+    if (portChanged) {
+      hidPort = port
+      hid.dispose()
+    }
+    if (portChanged || mode !== inputMode) {
+      inputMode = mode
+      backend.reset()
+    }
     windows.broadcast(EVENTS.settings, toPublicSettings(settings.get()))
   })
 
@@ -136,11 +184,20 @@ function bootstrap(): void {
     windows.openPicker().catch((error: Error) => logger.error(`打开选窗口浮层失败：${error.message}`))
   })
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
+    binder.stop()
     engine.stop()
     scheduler.stop()
-    remote.stop()
     api.stop()
+    if (engine.taskCompletion) {
+      event.preventDefault()
+      void engine.taskCompletion.then(() => app.quit(), (error: Error) => {
+        logger.error(`退出时结束任务失败：${error.message}`)
+        app.quit()
+      })
+      return
+    }
+    remote.stop()
     backend.dispose()
     globalShortcut.unregisterAll()
   })

@@ -16,6 +16,15 @@ import {
 
 const model = (over: Record<string, unknown>) => ModelConfigSchema.parse(over)
 
+test('旧设置使用自动模式，纯执行模式与标题可传给设置页', () => {
+  const previous = SettingsSchema.parse({ engine: { replyMode: 'auto' } })
+  assert.equal(previous.engine.mode, 'auto')
+  assert.equal(previous.engine.targetTitle, '')
+  const { engine } = toPublicSettings(SettingsSchema.parse({ engine: { mode: 'executor', targetTitle: 'WeChat' } }))
+  assert.equal(engine.mode, 'executor')
+  assert.equal(engine.targetTitle, 'WeChat')
+})
+
 test('默认设置包含一个已开启的默认智能体，回复方式为确认', () => {
   const s = defaultSettings()
   assert.equal(s.agents.length, 1)
@@ -60,26 +69,57 @@ test('单独配置了密钥时不被覆盖；画像沿用回复再沿用识别',
   assert.equal(resolveModelConfig({ vision, reply: null, profile: null }, 'profile').model, 'vl')
 })
 
-test('不同端点不能继承密钥，同一端点允许尾部斜杠差异', () => {
-  const vision = model({ baseUrl: 'https://vision.test/v1', apiKey: 'vision-fixture' })
-  const reply = model({ baseUrl: 'https://reply.test/v1' })
-  const profile = model({ baseUrl: vision.baseUrl })
-  assert.equal(resolveModelConfig({ vision, reply, profile }, 'reply').apiKey, '')
+test('不同端点不继承密钥，尾部斜杠不影响同一端点的继承', () => {
+  const vision = model({ baseUrl: 'https://vision.test/v1', apiKey: 'key-v' })
+  const reply = model({ baseUrl: 'https://text.test/v1', apiKey: 'key-r' })
+  assert.equal(resolveModelConfig({ vision, reply: { ...reply, apiKey: '' }, profile: null }, 'reply').apiKey, '')
+  const profile = model({ baseUrl: 'https://text.test/other' })
   assert.equal(resolveModelConfig({ vision, reply, profile }, 'profile').apiKey, '')
-  assert.equal(resolveModelConfig({ vision, reply: model({ baseUrl: `${vision.baseUrl}/` }), profile: null }, 'reply').apiKey, vision.apiKey)
+  assert.equal(resolveModelConfig({ vision, reply, profile: { ...profile, baseUrl: `${reply.baseUrl}/` } }, 'profile').apiKey, 'key-r')
 })
 
-test('直接或间接更换端点时不搬迁原先的独立密钥', () => {
-  const vision = model({ baseUrl: 'https://vision.test/v1', apiKey: 'vision-fixture' })
-  const reply = model({ apiKey: 'reply-fixture' })
+test('端点未变更时保留已保存的密钥', () => {
+  const vision = model({ baseUrl: 'https://vision.test/v1', apiKey: 'key-v' })
+  const reply = model({ baseUrl: 'https://text.test/v1', apiKey: 'key-r' })
   const previous = { vision, reply, profile: null }
-  const draft = { vision: { ...vision, apiKey: '' }, reply: { ...reply, apiKey: '' }, profile: null }
-  assert.equal(bindModelKeys(draft, previous).reply?.apiKey, reply.apiKey)
-  assert.throws(() => bindModelKeys({ ...draft, reply: { ...draft.reply, baseUrl: 'https://new.test/v1' } }, previous), /回复模型.*密钥/)
-  assert.throws(() => bindModelKeys({ ...draft, vision: model({ baseUrl: 'https://new.test/v1' }) }, previous), /识别模型.*密钥/)
-  const next = bindModelKeys({ ...draft, vision: model({ baseUrl: 'https://new.test/v1', apiKey: 'new-fixture' }) }, previous)
-  assert.equal(next.reply?.apiKey, '')
-  assert.equal(resolveModelConfig(next, 'reply').apiKey, 'new-fixture')
+  const next = bindModelKeys({
+    vision: { ...vision, baseUrl: `${vision.baseUrl}/`, apiKey: '' },
+    reply: { ...reply, model: 'another-model', apiKey: '' },
+    profile: null
+  }, previous)
+  assert.equal(next.vision.apiKey, 'key-v')
+  assert.equal(next.reply?.apiKey, 'key-r')
+})
+
+test('更换端点既不能保留旧密钥，也不能继承其他端点的密钥', () => {
+  const vision = model({ baseUrl: 'https://vision.test/v1', apiKey: 'key-v' })
+  const reply = model({ baseUrl: 'https://text.test/v1', apiKey: 'key-r' })
+  const newReply = model({ baseUrl: 'https://new.test/v1' })
+  const draft = { vision: { ...vision, apiKey: '' }, reply: newReply, profile: null }
+  assert.throws(() => bindModelKeys(draft, { vision, reply, profile: null }), /回复模型.*密钥/)
+  assert.throws(() => bindModelKeys(draft, { vision, reply: null, profile: null }), /回复模型.*密钥/)
+  const next = bindModelKeys({ ...draft, reply: { ...newReply, apiKey: 'key-new' } }, { vision, reply, profile: null })
+  assert.equal(next.reply?.apiKey, 'key-new')
+  assert.equal(next.reply?.baseUrl, newReply.baseUrl)
+})
+
+test('上一级改端点时不搬迁下一级自己的密钥，但可以继承新端点的新密钥', () => {
+  const vision = model({ baseUrl: 'https://vision.test/v1', apiKey: 'key-v' })
+  const reply = model({ apiKey: 'key-r' })
+  const newVision = model({ baseUrl: 'https://new.test/v1', apiKey: 'key-new' })
+  assert.throws(() => bindModelKeys({ vision: { ...newVision, apiKey: '' }, reply: null, profile: null }, { vision, reply: null, profile: null }), /识别模型.*密钥/)
+  const draft = { vision: newVision, reply: { ...reply, apiKey: '' }, profile: null }
+  assert.throws(() => bindModelKeys(draft, { vision, reply, profile: null }), /回复模型.*密钥/)
+  const next = bindModelKeys(draft, { vision, reply: draft.reply, profile: null })
+  assert.equal(resolveModelConfig(next, 'reply').apiKey, 'key-new')
+})
+
+test('上一级换端点时失去继承密钥的独立端点需要补填密钥', () => {
+  const vision = model({ baseUrl: 'https://vision.test/v1', apiKey: 'key-v' })
+  const reply = model({ baseUrl: vision.baseUrl })
+  const previous = { vision, reply, profile: null }
+  const draft = { ...previous, vision: model({ baseUrl: 'https://new.test/v1', apiKey: 'key-new' }) }
+  assert.throws(() => bindModelKeys(draft, previous), /回复模型.*密钥/)
 })
 
 test('公开设置仅返回模型密钥和远程令牌的设置状态', () => {

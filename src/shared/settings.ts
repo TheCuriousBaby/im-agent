@@ -62,11 +62,22 @@ export const SettingsSchema = z.object({
   input: z
     .object({
       humanize: z.boolean().default(true),
-      sendKeys: z.enum(['enter', 'ctrl-enter', 'compat']).default('enter')
+      sendKeys: z.enum(['enter', 'ctrl-enter', 'compat']).default('enter'),
+      // auto：识别到可用的硬件模组就走硬件，否则走软件模拟；software、hardware 为手动指定
+      backend: z.enum(['auto', 'software', 'hardware']).default('auto'),
+      hardware: z
+        .object({
+          // 串口号留空时按模组的 USB 标识自动查找
+          port: z.string().trim().default(''),
+          ack: z.boolean().default(true)
+        })
+        .prefault({})
     })
     .prefault({}),
   engine: z
     .object({
+      mode: z.enum(['auto', 'executor']).default('auto'),
+      targetTitle: z.string().default(''),
       replyMode: z.enum(['auto', 'confirm']).default('confirm'),
       pollIntervalMs: z.number().int().min(1000).max(60000).default(5000),
       afterReplyPollMs: z.number().int().min(500).max(60000).default(1500),
@@ -128,37 +139,45 @@ export function speedOf(engine: Pick<Settings['engine'], 'pollIntervalMs' | 'aft
 }
 
 type ModelSettings = Pick<Settings, 'vision' | 'reply' | 'profile'>
-type ModelRole = keyof ModelSettings
 
-export function normalizeModelEndpoint(endpoint: string): string {
-  return endpoint.trim().replace(/\/+$/, '')
+export function normalizeModelEndpoint(raw: string): string {
+  return raw.trim().replace(/\/+$/, '')
 }
 
-// 回复和画像可沿用上一级端点；仅同一端点可以沿用密钥。
-export function resolveModelConfig(settings: ModelSettings, role: ModelRole): ModelConfig {
-  if (role === 'vision') return settings.vision
-  const parent = resolveModelConfig(settings, role === 'reply' ? 'vision' : 'reply')
-  const own = settings[role]
-  if (!own) return parent
-  const baseUrl = own.baseUrl || parent.baseUrl
-  const endpoint = normalizeModelEndpoint(baseUrl)
-  const sameEndpoint = endpoint && endpoint === normalizeModelEndpoint(parent.baseUrl)
-  return { ...own, baseUrl, apiKey: own.apiKey || (sameEndpoint ? parent.apiKey : '') }
+// 回复沿用识别端点，画像沿用回复端点；密钥只在使用同一端点时沿用。
+export function resolveModelConfig(settings: ModelSettings, role: keyof ModelSettings): ModelConfig {
+  const { vision, reply, profile } = settings
+  const inherit = (own: ModelConfig, parent: ModelConfig): ModelConfig => {
+    const baseUrl = own.baseUrl || parent.baseUrl
+    const endpoint = normalizeModelEndpoint(baseUrl)
+    const sharesEndpoint = endpoint !== '' && endpoint === normalizeModelEndpoint(parent.baseUrl)
+    return { ...own, baseUrl, apiKey: own.apiKey || (sharesEndpoint ? parent.apiKey : '') }
+  }
+  if (role === 'vision') return vision
+  const resolvedReply = reply ? inherit(reply, vision) : vision
+  if (role === 'reply') return resolvedReply
+  return profile ? inherit(profile, resolvedReply) : resolvedReply
 }
 
-// 将保留的密钥绑定到各模型的生效端点，并校验端点变更。
+const MODEL_LABELS = { vision: '识别模型', reply: '回复模型', profile: '画像模型' } as const
+
+// 按生效端点保留已保存的密钥；变更端点时校验各角色能否取得对应密钥。
 export function bindModelKeys(draft: ModelSettings, previous: ModelSettings): ModelSettings {
-  const next = { vision: { ...draft.vision }, reply: draft.reply && { ...draft.reply }, profile: draft.profile && { ...draft.profile } }
-  const labels = { vision: '识别模型', reply: '回复模型', profile: '画像模型' }
+  const next = { vision: draft.vision, reply: draft.reply, profile: draft.profile }
   for (const role of ['vision', 'reply', 'profile'] as const) {
-    const own = next[role]
+    const own = draft[role]
     if (!own) continue
-    const old = resolveModelConfig(previous, role)
+
+    const before = resolveModelConfig(previous, role)
     const endpoint = normalizeModelEndpoint(resolveModelConfig(next, role).baseUrl)
-    const changed = endpoint !== normalizeModelEndpoint(old.baseUrl)
-    if (!changed && !own.apiKey) own.apiKey = previous[role]?.apiKey ?? ''
-    if (endpoint && !resolveModelConfig(next, role).apiKey && (changed || old.apiKey)) {
-      throw new Error(`${labels[role]}：请填写当前端点的密钥`)
+    const changed = endpoint !== normalizeModelEndpoint(before.baseUrl)
+    const previousKey = previous[role]?.apiKey ?? ''
+    const missingKey = (): Error => new Error(`${MODEL_LABELS[role]}：请填写当前端点对应的密钥`)
+    if (endpoint && changed && previousKey && !own.apiKey) throw missingKey()
+
+    next[role] = { ...own, apiKey: own.apiKey || (changed ? '' : previousKey) }
+    if (endpoint && !resolveModelConfig(next, role).apiKey && (changed || before.apiKey || !previous[role])) {
+      throw missingKey()
     }
   }
   return next
@@ -177,7 +196,7 @@ export type PublicSettings = Omit<Settings, 'vision' | 'reply' | 'profile' | 're
   remote: Omit<Settings['remote'], 'token'> & { tokenSet: boolean }
 }
 
-// 保存设置时的输入：模型密钥按生效端点保留，令牌留空保留原值。
+// 保存设置时的输入：模型密钥按端点保留，远程令牌留空保留原值。
 export type SettingsInput = Settings
 
 export function defaultSettings(): Settings {
@@ -201,7 +220,7 @@ export function toPublicSettings(s: Settings): PublicSettings {
   }
 }
 
-// 把脱敏设置还原成保存输入，密钥与令牌置空表示保持原值
+// 把脱敏设置还原成保存输入，未提供的新密钥和令牌以空串表示。
 export function publicToInput(p: PublicSettings): SettingsInput {
   const toModel = (m: PublicModelConfig): ModelConfig => {
     const { apiKeySet: _ignored, ...rest } = m

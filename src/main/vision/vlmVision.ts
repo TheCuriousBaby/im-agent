@@ -8,6 +8,7 @@ import { logger } from '../logger'
 
 export interface ObserveOptions {
   signal?: AbortSignal
+  lean?: boolean
   // 刚在搜索框输入过内容，需要识别搜索结果列表
   expectSearchResults?: boolean
 }
@@ -16,10 +17,21 @@ export interface VisionProvider {
   observe(frame: Frame, options?: ObserveOptions): Promise<Observation>
 }
 
-const SYSTEM_PROMPT = [
+const PROMPT_HEADER = [
   '你是即时通讯软件的界面分析器。输入是一张聊天软件窗口的截图（微信、企业微信、飞书、WhatsApp 等）。',
   '只输出一个 JSON 对象，不要输出任何解释。坐标一律用相对截图宽高的 0~1000 归一化数值，',
   '框的格式为 [左, 上, 右, 下]，原点在截图左上角。找不到的区域填 null，列表找不到填 []。',
+]
+
+const MESSAGE_RULES = [
+  '判断 role 的依据：用户自己发的消息（self）通常是绿色或蓝色等彩色气泡，在微信、WhatsApp 里靠右，在飞书等软件里也可能和别人一样靠左；',
+  '对方发的消息（peer）是白色或浅灰色气泡，旁边通常有对方的头像和昵称；居中的时间、撤回、系统提示是 system。',
+  '先根据这个窗口里气泡的配色和排版规律判断，同一个窗口内保持一致。图片、表情、文件等非文字消息，text 写成 [图片]、[表情]、[文件] 这样的占位。',
+  '不要编造截图中看不到的内容。'
+]
+
+const SYSTEM_PROMPT = [
+  ...PROMPT_HEADER,
   '',
   'JSON 字段：',
   '{',
@@ -34,10 +46,15 @@ const SYSTEM_PROMPT = [
   '  "messages": 消息列表里可见的消息，从上到下，每项 {"role": "self" 或 "peer" 或 "system", "text": 文字内容, "box": 该消息气泡的框}',
   '}',
   '',
-  '判断 role 的依据：用户自己发的消息（self）通常是绿色或蓝色等彩色气泡，在微信、WhatsApp 里靠右，在飞书等软件里也可能和别人一样靠左；',
-  '对方发的消息（peer）是白色或浅灰色气泡，旁边通常有对方的头像和昵称；居中的时间、撤回、系统提示是 system。',
-  '先根据这个窗口里气泡的配色和排版规律判断，同一个窗口内保持一致。图片、表情、文件等非文字消息，text 写成 [图片]、[表情]、[文件] 这样的占位。',
-  '不要编造截图中看不到的内容。'
+  ...MESSAGE_RULES
+].join('\n')
+
+const LEAN_SYSTEM_PROMPT = [
+  ...PROMPT_HEADER,
+  '只输出以下字段：conversation_title 为当前会话名称（看不出填空字符串），is_group 为是否群聊，',
+  'search_bar 为搜索框的框，input_area 为消息输入框的框。',
+  'messages 只取窗口里可见的最后 6 条消息，从上到下排列，每项只有 role 和 text。',
+  ...MESSAGE_RULES
 ].join('\n')
 
 const boxSchema = z
@@ -88,17 +105,18 @@ export function parseObservation(text: string): Observation {
 const PARSE_ATTEMPTS = 2
 
 export class VlmVision implements VisionProvider {
-  constructor(private readonly client: ModelClient) {}
+  constructor(private readonly client: Pick<ModelClient, 'ask'>) {}
 
   async observe(frame: Frame, options: ObserveOptions = {}): Promise<Observation> {
-    const user = options.expectSearchResults
+    const user = !options.lean && options.expectSearchResults
       ? '请分析这张截图。当前正在使用搜索，请重点给出 search_results。'
       : '请分析这张截图。'
     let lastError: Error | null = null
     for (let attempt = 1; attempt <= PARSE_ATTEMPTS; attempt++) {
       const result = await this.client.ask({
         role: 'vision',
-        system: SYSTEM_PROMPT,
+        system: options.lean ? LEAN_SYSTEM_PROMPT : SYSTEM_PROMPT,
+        ...(options.lean && { maxOutputTokens: 600 }),
         user,
         images: [{ base64: frame.imageBase64, mime: frame.mime }],
         signal: options.signal

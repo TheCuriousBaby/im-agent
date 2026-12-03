@@ -8,14 +8,14 @@ export function ModelsSection(): React.JSX.Element {
   const { draft, patch, secrets, setSecret, saveAndTest, busy, results } = useSettingsContext()
 
   const toggleSeparate = (role: 'reply' | 'profile', on: boolean): void => {
-    const parent = role === 'profile' ? draft.reply ?? draft.vision : draft.vision
+    const parent = role === 'profile' ? (draft.reply ?? draft.vision) : draft.vision
     patch({ [role]: on ? { ...parent, baseUrl: '', apiKeySet: false } : null })
   }
 
   return (
     <div className="section">
       <p className="muted">
-        识别模型必须支持图片输入。回复默认沿用识别模型，画像默认沿用回复模型。截图和对话内容只会发送到你在这里填写的端点。
+        识别模型必须支持图片输入。回复默认沿用识别模型，画像默认沿用回复模型。密钥仅在使用同一端点时沿用。
       </p>
       <ModelForm
         title="识别模型（看截图）"
@@ -62,6 +62,19 @@ export function EngineSection(): React.JSX.Element {
       <div className="card">
         <h3>回复与切换</h3>
         <div className="grid">
+          <label className="field">
+            <span>引擎模式</span>
+            <select value={draft.engine.mode}
+              onChange={(e) => patch({ engine: { ...draft.engine, mode: e.target.value as 'auto' | 'executor' } })}>
+              <option value="auto">自动模式</option>
+              <option value="executor">纯执行模式</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>纯执行模式窗口标题（包含匹配）</span>
+            <input value={draft.engine.targetTitle}
+              onChange={(e) => patch({ engine: { ...draft.engine, targetTitle: e.target.value } })} />
+          </label>
           <label className="field">
             <span>回复方式</span>
             <select
@@ -114,6 +127,37 @@ export function EngineSection(): React.JSX.Element {
       <div className="card">
         <h3>键鼠输入</h3>
         <div className="grid">
+          <label className="field">
+            <span>输入方式</span>
+            <select
+              value={draft.input.backend}
+              onChange={(e) => patch({ input: { ...draft.input, backend: e.target.value as 'auto' | 'software' | 'hardware' } })}
+            >
+              <option value="auto">自动（识别到硬件模组走硬件，否则软件模拟）</option>
+              <option value="software">软件模拟（robotjs）</option>
+              <option value="hardware">硬件 HID 模组（手动指定）</option>
+            </select>
+          </label>
+          {draft.input.backend !== 'software' && (
+            <>
+              <label className="field">
+                <span>串口号（留空自动查找）</span>
+                <input
+                  value={draft.input.hardware.port}
+                  placeholder="例如 COM3"
+                  onChange={(e) => patch({ input: { ...draft.input, hardware: { ...draft.input.hardware, port: e.target.value } } })}
+                />
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={draft.input.hardware.ack}
+                  onChange={(e) => patch({ input: { ...draft.input, hardware: { ...draft.input.hardware, ack: e.target.checked } } })}
+                />
+                <span>模组对每条指令回复 OK（需要模组程序里接好回执）</span>
+              </label>
+            </>
+          )}
           <label className="field">
             <span>发送键</span>
             <select

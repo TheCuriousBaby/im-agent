@@ -104,6 +104,8 @@ export class LocalScheduler implements TaskSource {
     let changed = false
     for (const task of this.tasks.values()) {
       if (!task.enabled || task.nextRunAt === null || task.nextRunAt > now) continue
+      const updated = this.recompute({ ...task, lastRunAt: now, lastStatus: 'queued' })
+      this.tasks.set(task.id, task.cron ? updated : { ...updated, enabled: false, nextRunAt: null })
       this.sink.submit({
         id: `${task.id}:${task.nextRunAt}`,
         source: this.id,
@@ -111,8 +113,6 @@ export class LocalScheduler implements TaskSource {
         actions: task.actions,
         createdAt: now
       })
-      const updated = this.recompute({ ...task, lastRunAt: now, lastStatus: 'queued' })
-      this.tasks.set(task.id, task.cron ? updated : { ...updated, enabled: false, nextRunAt: null })
       changed = true
     }
     if (changed) this.persist()

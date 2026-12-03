@@ -15,10 +15,19 @@ export interface TaskSource {
   report?(report: TaskReport): void | Promise<void>
 }
 
+const fileSource = {
+  path: z.string().min(1).max(1024).optional(),
+  url: z.url({ protocol: /^https?$/ }).optional(),
+  data: z.string().optional()
+}
+
 export const TaskActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('text'), text: z.string().min(1).max(5000) }),
-  z.object({ type: z.literal('image'), path: z.string().min(1).max(1024) })
-])
+  z.object({ type: z.literal('image'), ...fileSource }),
+  z.object({ type: z.literal('file'), ...fileSource, name: z.string().optional() })
+]).refine((action) => action.type === 'text' ||
+  [action.path, action.url, action.data].filter((value) => value !== undefined).length === 1,
+  '图片或文件需要指定 path、url、data 中的一项')
 
 export const TaskInputSchema = z.object({
   id: z.string().min(1).max(128).optional(),

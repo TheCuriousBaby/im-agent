@@ -52,7 +52,7 @@ export function ModelForm(props: {
           <input value={value.baseUrl} onChange={(e) => onChange({ ...value, baseUrl: e.target.value })} />
         </label>
         <label className="field wide">
-          <span>密钥{value.apiKeySet ? '（端点不变时，留空保留原密钥）' : '（回复和画像仅在端点相同时可沿用上一级密钥）'}</span>
+          <span>密钥{value.apiKeySet ? '（端点未变更时，留空保留已设置的密钥）' : '（回复或画像与上一级使用同一端点时可留空）'}</span>
           <input
             type="password"
             autoComplete="off"
