@@ -9,10 +9,12 @@ import { UsageMeter } from './ai/usageMeter'
 import { LocalApi } from './api/localApi'
 import { ReplyBrain } from './brain/replyBrain'
 import { captureWindowFrame } from './capture/screenshot'
-import { focusWindow, getForegroundWindow, getWindowInfo } from './capture/windowProbe'
+import { focusWindow, getForegroundWindow, getWindowInfo, listWindows } from './capture/windowProbe'
 import { Engine } from './engine/engine'
 import { RobotInputBackend } from './executor/inputBackend'
-import { InputController } from './executor/inputController'
+import { InputController, writeClipboardFile } from './executor/inputController'
+import { TaskFiles } from './executor/taskFiles'
+import { ExecutorBinder } from './executorBinder'
 import { registerIpc } from './ipc/register'
 import { logger, onLog } from './logger'
 import { ProfileExtractor } from './profile/profileExtractor'
@@ -20,6 +22,7 @@ import { ProfileStore } from './profile/profileStore'
 import { LocalScheduler } from './scheduler/localScheduler'
 import { WsTaskSource } from './scheduler/remote/wsTaskSource'
 import type { TaskSource } from './scheduler/taskSource'
+import { TaskStore } from './scheduler/taskStore'
 import { SettingsStore } from './settings/settingsStore'
 import { VlmVision } from './vision/vlmVision'
 import { TargetSelection } from './windows/targetSelection'
@@ -63,6 +66,7 @@ function bootstrap(): void {
     {
       readText: () => clipboard.readText(),
       writeText: (text) => clipboard.writeText(text),
+      writeFileFromPath: writeClipboardFile,
       writeImageFromPath: (path) => {
         const image = nativeImage.createFromPath(path)
         if (image.isEmpty()) throw new Error(`无法读取图片：${path}`)
@@ -75,7 +79,6 @@ function bootstrap(): void {
   const scheduler = new LocalScheduler(join(userData, 'tasks.json'))
   const remote = new WsTaskSource(() => ({ url: settings.get().remote.wsUrl, token: settings.get().remote.token }))
   const sources: TaskSource[] = [scheduler, remote]
-  const taskSources = new Map<string, string>()
 
   const engine = new Engine({
     settings: () => settings.get(),
@@ -86,22 +89,20 @@ function bootstrap(): void {
     input,
     profiles,
     extractor,
-    reportTask: (report: TaskReport) => {
-      const sourceId = taskSources.get(report.taskId)
-      for (const source of sources) {
-        if (source.id === sourceId) void source.report?.(report)
-      }
-      if (report.status === 'succeeded' || report.status === 'failed' || report.status === 'cancelled') {
-        taskSources.delete(report.taskId)
-      }
-    },
-    onStatus: (status) => windows.broadcast(EVENTS.engineStatus, status)
+    store: new TaskStore(userData),
+    files: new TaskFiles(userData),
+    reportTask: (report, sourceId) => { void sources.find((source) => source.id === sourceId)?.report?.(report) },
+    onStatus: (status) => {
+      if (status.phase === 'STARTING') binder.stop()
+      windows.broadcast(EVENTS.engineStatus, status)
+    }
   })
 
-  const submit = (task: TaskMessage): void => {
-    taskSources.set(task.id, task.source)
-    engine.submitTask(task)
-  }
+  const binder: ExecutorBinder = new ExecutorBinder(listWindows, () => engine.status().running, (selected) => {
+    target.set(selected)
+    engine.start(selected)
+  })
+  const submit = (task: TaskMessage): TaskReport | undefined => engine.submitTask(task)
   const api = new LocalApi(engine, submit)
 
   const applyConfig = (): void => {
@@ -111,9 +112,20 @@ function bootstrap(): void {
     if (s.remote.enabled) remote.start({ submit })
   }
 
+  engine.restoreTasks()
   scheduler.start({ submit })
   applyConfig()
-  settings.onChange(() => {
+  let binding = settings.get().engine
+  const bind = (): void => {
+    void binder.apply(binding).catch((error: Error) => logger.error(`自动绑定窗口失败：${error.message}`))
+  }
+  bind()
+  settings.onChange((s) => {
+    if (binding.mode !== s.engine.mode || binding.targetTitle !== s.engine.targetTitle) {
+      binding = s.engine
+      engine.applyMode()
+      bind()
+    }
     applyConfig()
     windows.broadcast(EVENTS.settings, toPublicSettings(settings.get()))
   })
@@ -136,11 +148,20 @@ function bootstrap(): void {
     windows.openPicker().catch((error: Error) => logger.error(`打开选窗口浮层失败：${error.message}`))
   })
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
+    binder.stop()
     engine.stop()
     scheduler.stop()
-    remote.stop()
     api.stop()
+    if (engine.taskCompletion) {
+      event.preventDefault()
+      void engine.taskCompletion.then(() => app.quit(), (error: Error) => {
+        logger.error(`退出时结束任务失败：${error.message}`)
+        app.quit()
+      })
+      return
+    }
+    remote.stop()
     backend.dispose()
     globalShortcut.unregisterAll()
   })

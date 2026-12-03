@@ -1,7 +1,7 @@
 // 本机控制 API：仅监听 127.0.0.1，需要 Bearer 令牌，拒绝带 Origin 的浏览器请求与异常 Host。
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
-import type { EngineStatus, TaskMessage } from '../../shared/types'
+import type { EngineStatus, TaskMessage, TaskReport } from '../../shared/types'
 import { logger } from '../logger'
 import { TaskInputSchema, toTaskMessage } from '../scheduler/taskSource'
 
@@ -54,7 +54,7 @@ export class LocalApi {
 
   constructor(
     private readonly engine: LocalApiEngine,
-    private readonly submit: (task: TaskMessage) => void
+    private readonly submit: (task: TaskMessage) => TaskReport | undefined
   ) {}
 
   apply(config: LocalApiConfig): void {
@@ -99,7 +99,8 @@ export class LocalApi {
       case 'POST /tasks': {
         const input = TaskInputSchema.parse(JSON.parse(await readBody(req)))
         const task = toTaskMessage(input, 'local-api')
-        this.submit(task)
+        const report = this.submit(task)
+        if (report) return sendJson(res, 200, { id: task.id, report })
         return sendJson(res, 202, { id: task.id })
       }
       default:

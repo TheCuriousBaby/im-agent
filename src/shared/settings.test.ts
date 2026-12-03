@@ -16,6 +16,15 @@ import {
 
 const model = (over: Record<string, unknown>) => ModelConfigSchema.parse(over)
 
+test('旧设置使用自动模式，纯执行模式与标题可传给设置页', () => {
+  const previous = SettingsSchema.parse({ engine: { replyMode: 'auto' } })
+  assert.equal(previous.engine.mode, 'auto')
+  assert.equal(previous.engine.targetTitle, '')
+  const { engine } = toPublicSettings(SettingsSchema.parse({ engine: { mode: 'executor', targetTitle: 'WeChat' } }))
+  assert.equal(engine.mode, 'executor')
+  assert.equal(engine.targetTitle, 'WeChat')
+})
+
 test('默认设置包含一个已开启的默认智能体，回复方式为确认', () => {
   const s = defaultSettings()
   assert.equal(s.agents.length, 1)

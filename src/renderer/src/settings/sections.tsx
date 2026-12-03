@@ -63,6 +63,19 @@ export function EngineSection(): React.JSX.Element {
         <h3>回复与切换</h3>
         <div className="grid">
           <label className="field">
+            <span>引擎模式</span>
+            <select value={draft.engine.mode}
+              onChange={(e) => patch({ engine: { ...draft.engine, mode: e.target.value as 'auto' | 'executor' } })}>
+              <option value="auto">自动模式</option>
+              <option value="executor">纯执行模式</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>纯执行模式窗口标题（包含匹配）</span>
+            <input value={draft.engine.targetTitle}
+              onChange={(e) => patch({ engine: { ...draft.engine, targetTitle: e.target.value } })} />
+          </label>
+          <label className="field">
             <span>回复方式</span>
             <select
               value={draft.engine.replyMode}

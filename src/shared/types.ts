@@ -58,7 +58,10 @@ export interface TargetWindow {
   rect: Rect
 }
 
-export type TaskAction = { type: 'text'; text: string } | { type: 'image'; path: string }
+export type TaskAction =
+  | { type: 'text'; text: string }
+  | { type: 'image'; path?: string; url?: string; data?: string }
+  | { type: 'file'; path?: string; url?: string; data?: string; name?: string }
 
 export interface TaskTarget {
   name: string
@@ -75,12 +78,15 @@ export interface TaskMessage {
 }
 
 export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+export type Delivery = 'confirmed' | 'unconfirmed'
 
 export interface TaskReport {
   taskId: string
   status: TaskStatus
   error?: string
   finishedAt: number
+  delivery?: Delivery
+  actionResults?: Array<{ index: number; delivery: Delivery }>
 }
 
 // 本地定时任务：cron 与 runAt 二选一

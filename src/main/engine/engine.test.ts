@@ -1,6 +1,9 @@
 // engine 的集成测试：用假的截图、视觉、回复、键鼠与窗口驱动状态机，覆盖回复、确认、任务发送与失败。
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { afterEach, test } from 'node:test'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { SettingsSchema, type Settings } from '../../shared/settings'
 import type {
   EngineStatus,
@@ -17,6 +20,18 @@ import type { InputBackend } from '../executor/inputBackend'
 import { InputController } from '../executor/inputController'
 import { THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH } from '../capture/frameDiff'
 import { Engine } from './engine'
+import { TaskStore } from '../scheduler/taskStore'
+import { TaskFiles } from '../executor/taskFiles'
+
+const dirs: string[] = []
+function userData(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'im-agent-engine-'))
+  dirs.push(dir)
+  return dir
+}
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 
 const TARGET: TargetWindow = {
   hwnd: '1',
@@ -72,6 +87,10 @@ interface Harness {
   statuses: EngineStatus[]
   decideCalls: number
   visionCalls: number
+  captureCalls: number
+  ingestCalls: number
+  reportSources: string[]
+  settings: Settings
 }
 
 // 与真实缩略图同尺寸的 BGRA 位图：右下角区域按 flip 交替，保证整帧检测能看到变化；会话列表区域随 listVersion 变化
@@ -94,6 +113,8 @@ function harness(
   observations: Observation[],
   options: {
     replyMode?: 'auto' | 'confirm'
+    mode?: 'auto' | 'executor'
+    dir?: string
     reply?: string
     skip?: boolean
     staticFrames?: boolean
@@ -112,6 +133,7 @@ function harness(
   settings.engine.pollIntervalMs = 5
   settings.engine.afterReplyPollMs = 5
   settings.engine.replyMode = options.replyMode ?? 'confirm'
+  settings.engine.mode = options.mode ?? 'auto'
   settings.engine.idleRefreshMs = options.idleRefreshMs ?? 0
   settings.input.humanize = false
   settings.input.sendKeys = options.sendKeys ?? 'enter'
@@ -123,7 +145,8 @@ function harness(
     {
       readText: () => '',
       writeText: (text) => clipboardWrites.push(text),
-      writeImageFromPath: () => undefined
+      writeImageFromPath: (path) => clipboardWrites.push('image:' + path),
+      writeFileFromPath: async (path) => { clipboardWrites.push('file:' + path) }
     },
     () => false
   )
@@ -135,11 +158,16 @@ function harness(
     reports: [],
     statuses: [],
     decideCalls: 0,
-    visionCalls: 0
+    visionCalls: 0,
+    captureCalls: 0,
+    ingestCalls: 0,
+    reportSources: [],
+    settings
   }
 
   let frameNo = 0
   const capture = async (): Promise<CapturedFrame> => {
+    state.captureCalls++
     frameNo++
     return {
       frame: {
@@ -154,7 +182,10 @@ function harness(
     }
   }
 
+  const dir = options.dir ?? userData()
   state.engine = new Engine({
+    store: new TaskStore(dir),
+    files: new TaskFiles(dir),
     settings: () => settings,
     capture,
     windows: {
@@ -184,8 +215,11 @@ function harness(
     },
     input,
     profiles: { find: () => null },
-    extractor: { ingest: () => undefined },
-    reportTask: (report) => state.reports.push(report),
+    extractor: { ingest: () => { state.ingestCalls++ } },
+    reportTask: (report, source) => {
+      state.reports.push(report)
+      state.reportSources.push(source)
+    },
     onStatus: (status) => state.statuses.push(status),
     errorBackoffMs: 5
   })
@@ -206,6 +240,141 @@ const task = (name: string, texts: string[]): TaskMessage => ({
   target: { name, chatType: 'single' },
   actions: texts.map((text) => ({ type: 'text' as const, text })),
   createdAt: 0
+})
+
+test('执行模式空闲时不采集画面、回复或抽取画像', async (t) => {
+  const h = harness([], { mode: 'executor' })
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await new Promise((resolve) => setTimeout(resolve, 45))
+  assert.deepEqual([h.captureCalls, h.visionCalls, h.decideCalls, h.ingestCalls], [0, 0, 0, 0])
+})
+
+test('识别期间切换纯执行模式后结束自动回复周期', async (t) => {
+  const h = harness([], {
+    visionFn: (_call, index) => {
+      if (index === 1) {
+        h.settings.engine.mode = 'executor'
+        h.engine.applyMode()
+      }
+      return observation('Bob', [msg('peer', String(index))])
+    }
+  })
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await waitFor(() => h.visionCalls >= 2)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.deepEqual([h.visionCalls, h.decideCalls, h.ingestCalls], [2, 0, 0])
+})
+
+test('执行模式依序发送三种动作，逐项确认并向重复提交方回放终态', async (t) => {
+  const dir = userData()
+  const history = [msg('self', '通 知：ＡＢＣ')]
+  const h = harness([
+    observation('Bob', []), observation('Bob', history),
+    observation('Bob', [...history, msg('self', '图片')]),
+    observation('Bob', [...history, msg('self', '图片')])
+  ], { mode: 'executor', dir })
+  t.after(() => { h.engine.stop() })
+  const original = task('Bob', ['abc'])
+  original.source = 'remote-ws'
+  original.actions.push({ type: 'image', data: 'YQ==' }, { type: 'file', data: 'Yg==', name: '文档.txt' })
+  h.engine.submitTask(original)
+  const duplicate = { ...original, source: 'local-api' }
+  h.engine.submitTask(duplicate)
+  h.engine.start(TARGET)
+  await waitFor(() => h.reports.some((r) => r.status === 'running'))
+  h.engine.submitTask(duplicate)
+  await waitFor(() => h.reports.some((r) => r.status === 'succeeded'), 6500)
+  const completed = h.reports.at(-1)!
+  assert.deepEqual(completed.actionResults, [
+    { index: 0, delivery: 'confirmed' }, { index: 1, delivery: 'confirmed' }, { index: 2, delivery: 'unconfirmed' }
+  ])
+  assert.equal(completed.delivery, 'unconfirmed')
+  assert.deepEqual(h.clipboardWrites.filter(Boolean), [
+    'abc', 'image:' + join(dir, 'task-files', original.id, 'image.png'),
+    'file:' + join(dir, 'task-files', original.id, '文档.txt')
+  ])
+  assert.equal(existsSync(join(dir, 'task-files', original.id)), false)
+  assert.deepEqual(h.engine.submitTask(duplicate), completed)
+  assert.deepEqual(h.reportSources, ['remote-ws', 'remote-ws', 'remote-ws', 'local-api'])
+  assert.equal(h.backend.calls.filter((key) => key === 'key:enter').length, 3)
+})
+
+test('重启恢复排队任务并回报中断任务，执行后可再次读取原终态', async (t) => {
+  const dir = userData()
+  const interrupted = { ...task('Bob', ['旧任务']), source: 'remote-ws' }
+  const queued = { ...task('Bob', ['新任务']), id: 'next', source: 'local-api' }
+  const store = new TaskStore(dir)
+  store.enqueue(interrupted)
+  store.enqueue(queued)
+  store.begin()
+  const partial = await new TaskFiles(dir).resolve(interrupted.id, { type: 'file', data: 'YQ==' }, new AbortController().signal)
+  const h = harness([observation('Bob', []), observation('Bob', [msg('self', '新任务')])], { dir, mode: 'executor' })
+  h.engine.restoreTasks()
+  assert.equal(existsSync(partial), false)
+  assert.deepEqual(h.reports.map((r) => [r.taskId, r.status]), [[interrupted.id, 'failed'], ['next', 'queued']])
+  assert.equal(h.reports[0].error, '进程中断，发送状态未知，未自动重发')
+  assert.deepEqual(h.reportSources, ['remote-ws', 'local-api'])
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await waitFor(() => h.reports.at(-1)?.status === 'succeeded')
+  assert.equal(h.reports.at(-1)?.delivery, 'confirmed')
+  assert.deepEqual(h.clipboardWrites.filter(Boolean), ['新任务'])
+  const restarted = harness([], { dir })
+  restarted.engine.restoreTasks()
+  assert.equal(restarted.reports.length, 0)
+  assert.deepEqual(restarted.engine.submitTask(queued), h.reports.at(-1))
+  assert.deepEqual(restarted.engine.submitTask(interrupted), h.reports[0])
+})
+
+test('群聊文件以新增一条本人消息确认，确认观察失败的文字保留为未确认', async (t) => {
+  const h = harness([], {
+    mode: 'executor',
+    visionFn: (_call, i) => {
+      if (i === 2) throw new Error('识别失败')
+      return observation('项目群', i === 0 ? [] : [msg('self', '文件')], { isGroup: true })
+    }
+  })
+  const job = task('项目群', ['收件确认'])
+  job.target.chatType = 'group'
+  job.actions.unshift({ type: 'file', data: 'YQ==' })
+  h.engine.submitTask(job)
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await waitFor(() => h.reports.at(-1)?.status === 'succeeded')
+  assert.deepEqual(h.reports.at(-1)?.actionResults, [
+    { index: 0, delivery: 'confirmed' }, { index: 1, delivery: 'unconfirmed' }
+  ])
+  assert.equal(h.backend.calls.filter((k) => k === 'key:enter').length, 2)
+})
+
+test('附件发送失败或被停止后清理临时文件并保存终态', async (t) => {
+  for (const status of ['failed', 'cancelled'] as const) {
+    await t.test(status, async (sub) => {
+      const dir = userData()
+      const h = harness([observation('Bob', [])], { mode: 'executor', dir })
+      const job = task('Bob', [])
+      job.actions.push({ type: 'file', name: 'a.txt', data: 'YQ==' })
+      h.backend.onKeyTap = (key) => {
+        if (key !== 'v') return
+        assert.ok(existsSync(join(dir, 'task-files', job.id, 'a.txt')))
+        if (status === 'cancelled') h.engine.stop()
+        else throw new Error('粘贴失败')
+      }
+      h.engine.submitTask(job)
+      h.engine.start(TARGET)
+      sub.after(() => { h.engine.stop() })
+      assert.ok(h.engine.taskCompletion)
+      await h.engine.taskCompletion
+      assert.equal(h.engine.taskCompletion, undefined)
+      assert.equal(h.reports.at(-1)?.status, status)
+      assert.equal(existsSync(join(dir, 'task-files', job.id)), false)
+      assert.deepEqual(new TaskStore(dir).lookup(job.id), h.reports.at(-1))
+      assert.equal(h.backend.calls.includes('key:enter'), false)
+      assert.equal(h.reports.at(-1)?.error, status === 'failed' ? '粘贴失败' : '被暂停或停止中断')
+    })
+  }
 })
 
 test('启动时已有的消息视为基线，不会回复', async () => {

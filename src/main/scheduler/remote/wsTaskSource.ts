@@ -1,9 +1,10 @@
-// 远程任务源（预留）：通过 WebSocket 接收外部服务下发的任务并回传执行结果，默认关闭。
+// 远程任务源通过 WebSocket 接收发送任务，回传状态并缓冲最近 200 条离线回报。
 //
 // 协议（JSON 文本帧）：
 //   客户端连接后先发送 {"type":"auth","token":"..."}
 //   服务端下发 {"type":"task","task":{"id":"...","target":{"name":"...","chatType":"single"},"actions":[{"type":"text","text":"..."}]}}
-//   客户端回传 {"type":"report","report":{"taskId":"...","status":"succeeded","finishedAt":1730000000000}}
+//   auth 后按序发送积存的回报，再实时回传任务进度和每项动作的送达结果。
+//   {"type":"report","report":{"taskId":"...","status":"succeeded","finishedAt":1730000000000,"delivery":"confirmed","actionResults":[{"index":0,"delivery":"confirmed"}]}}
 import { z } from 'zod'
 import type { TaskReport } from '../../../shared/types'
 import { logger } from '../../logger'
@@ -24,6 +25,7 @@ export class WsTaskSource implements TaskSource {
   private socket: WebSocket | null = null
   private sink: TaskSink | null = null
   private stopped = true
+  private readonly buffered: TaskReport[] = []
   private retry = 0
   private reconnectTimer: NodeJS.Timeout | null = null
 
@@ -44,8 +46,11 @@ export class WsTaskSource implements TaskSource {
   }
 
   report(report: TaskReport): void {
-    if (this.socket?.readyState === WebSocket.OPEN) {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify({ type: 'report', report }))
+    } else {
+      this.buffered.push(report)
+      if (this.buffered.length > 200) this.buffered.shift()
     }
   }
 
@@ -58,22 +63,31 @@ export class WsTaskSource implements TaskSource {
     const socket = new WebSocket(url)
     this.socket = socket
     socket.addEventListener('open', () => {
+      if (socket !== this.socket) return
       this.retry = 0
       socket.send(JSON.stringify({ type: 'auth', token }))
+      while (this.buffered.length) {
+        socket.send(JSON.stringify({ type: 'report', report: this.buffered[0] }))
+        this.buffered.shift()
+      }
       logger.info('远程任务源已连接')
     })
     socket.addEventListener('message', (event) => this.onMessage(String(event.data)))
-    socket.addEventListener('close', () => this.scheduleReconnect())
+    socket.addEventListener('close', () => {
+      if (socket === this.socket) this.scheduleReconnect()
+    })
     socket.addEventListener('error', () => logger.warn('远程任务源连接出错'))
   }
 
   private onMessage(text: string): void {
+    let frame: z.infer<typeof ServerFrameSchema>
     try {
-      const frame = ServerFrameSchema.parse(JSON.parse(text))
-      this.sink?.submit(toTaskMessage(frame.task, this.id))
+      frame = ServerFrameSchema.parse(JSON.parse(text))
     } catch (error) {
       logger.warn(`忽略无法识别的远程任务帧: ${(error as Error).message.slice(0, 120)}`)
+      return
     }
+    this.sink?.submit(toTaskMessage(frame.task, this.id))
   }
 
   private scheduleReconnect(): void {

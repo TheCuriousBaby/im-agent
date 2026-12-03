@@ -67,6 +67,8 @@ export const SettingsSchema = z.object({
     .prefault({}),
   engine: z
     .object({
+      mode: z.enum(['auto', 'executor']).default('auto'),
+      targetTitle: z.string().default(''),
       replyMode: z.enum(['auto', 'confirm']).default('confirm'),
       pollIntervalMs: z.number().int().min(1000).max(60000).default(5000),
       afterReplyPollMs: z.number().int().min(500).max(60000).default(1500),

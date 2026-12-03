@@ -1,8 +1,10 @@
 // 引擎：监控目标窗口的新消息并回复，切换未读会话，按任务消息向指定联系人发送内容。
 import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { Settings } from '../../shared/settings'
 import type {
   EnginePhase,
+  Delivery,
   EngineStatus,
   Frame,
   NormBox,
@@ -19,6 +21,8 @@ import { changedFractionInBox, hasFrameChanged } from '../capture/frameDiff'
 import type { CapturedFrame } from '../capture/screenshot'
 import { AbortedError, isAborted } from '../abort'
 import type { InputController } from '../executor/inputController'
+import type { TaskFiles } from '../executor/taskFiles'
+import type { TaskStore } from '../scheduler/taskStore'
 import { logger } from '../logger'
 import type { ReplyBrain } from '../brain/replyBrain'
 import type { ProfileExtractor } from '../profile/profileExtractor'
@@ -42,7 +46,9 @@ export interface EngineDeps {
   input: InputController
   profiles: Pick<ProfileStore, 'find'>
   extractor: Pick<ProfileExtractor, 'ingest'>
-  reportTask: (report: TaskReport) => void
+  store: TaskStore
+  files: TaskFiles
+  reportTask: (report: TaskReport, source: string) => void
   onStatus: (status: EngineStatus) => void
   now?: () => number
   errorBackoffMs?: number
@@ -95,7 +101,7 @@ interface CachedObservation {
 }
 
 interface AutoReplyGuard {
-  verified: { frame: Frame; inputArea: NormBox }
+  verified: Pick<CachedObservation, 'frame' | 'observation'>
   check: () => Promise<void>
 }
 
@@ -114,6 +120,19 @@ function replyAnchor(messages: Observation['messages']): string[] {
   return last?.role === 'peer' && last.text.trim() ? recent.map(messageKey) : []
 }
 
+function actionDelivery(action: TaskAction, before: Observation['messages'], after: Observation['messages']): Delivery {
+  if (action.type === 'text') {
+    const last = after.at(-1)
+    const normalize = (text: string): string => text.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+    const observed = normalize(last?.text ?? '')
+    const sent = normalize(action.text)
+    return last?.role === 'self' && observed && sent && (observed.includes(sent) || sent.includes(observed))
+      ? 'confirmed' : 'unconfirmed'
+  }
+  const selfCount = (messages: Observation['messages']): number => messages.filter((m) => m.role === 'self').length
+  return selfCount(after) === selfCount(before) + 1 ? 'confirmed' : 'unconfirmed'
+}
+
 export class Engine {
   private phase: EnginePhase = 'STOPPED'
   private phaseSince = 0
@@ -125,8 +144,9 @@ export class Engine {
 
   private stopController: AbortController | null = null
   private pauseController = new AbortController()
+  private autoCycle?: AbortController
+  private taskInFlight?: Promise<void>
 
-  private readonly queue: TaskMessage[] = []
   private readonly outbox: OutboxItem[] = []
   private readonly replyWork = new Map<string, ReplyWork>()
   private readonly tracker = new MessageTracker()
@@ -144,6 +164,10 @@ export class Engine {
 
   constructor(private readonly deps: EngineDeps) {}
 
+  get taskCompletion(): Promise<void> | undefined {
+    return this.taskInFlight
+  }
+
   private now(): number {
     return (this.deps.now ?? Date.now)()
   }
@@ -157,7 +181,7 @@ export class Engine {
       target: this.target,
       pendingReply: this.pendings[0] ?? null,
       pendingCount: this.pendings.length,
-      queuedTasks: this.queue.length,
+      queuedTasks: this.deps.store.queued.length,
       lastError: this.lastError
     }
   }
@@ -176,7 +200,12 @@ export class Engine {
   private opSignal(): AbortSignal {
     const signals = [this.pauseController.signal]
     if (this.stopController) signals.push(this.stopController.signal)
+    if (this.autoCycle) signals.push(this.autoCycle.signal)
     return AbortSignal.any(signals)
+  }
+
+  applyMode(): void {
+    if (this.deps.settings().engine.mode === 'executor') this.autoCycle?.abort(new AbortedError())
   }
 
   start(target: TargetWindow): EngineStatus {
@@ -216,6 +245,7 @@ export class Engine {
     this.outbox.length = 0
     this.replyWork.clear()
     this.stopController?.abort()
+    this.autoCycle = undefined
     this.pauseController.abort()
     this.setPhase('STOPPED')
     logger.info('引擎已停止')
@@ -243,12 +273,36 @@ export class Engine {
     return this.status()
   }
 
-  submitTask(task: TaskMessage): void {
-    if (this.queue.length >= MAX_QUEUED_TASKS) {
-      this.deps.reportTask({ taskId: task.id, status: 'failed', error: '任务队列已满', finishedAt: this.now() })
+  restoreTasks(): void {
+    const { store } = this.deps
+    const running = store.running
+    if (running) {
+      this.deps.files.clean(running.id)
+      const saved = store.lookup(running.id)
+      if (saved) {
+        store.clearRunning()
+        this.deps.reportTask(saved, running.source)
+      } else {
+        this.report(running, 'failed', { error: '进程中断，发送状态未知，未自动重发' })
+      }
+    }
+    for (const task of store.queued) this.report(task, 'queued')
+    this.emit()
+  }
+
+  submitTask(task: TaskMessage): TaskReport | undefined {
+    const { store } = this.deps
+    const saved = store.lookup(task.id)
+    if (saved) {
+      this.deps.reportTask(saved, task.source)
+      return saved
+    }
+    if (store.running?.id === task.id || store.queued.some((queued) => queued.id === task.id)) {
+      logger.info(`忽略重复任务：${task.id}`)
       return
     }
-    this.queue.push(task)
+    if (store.queued.length >= MAX_QUEUED_TASKS) return this.report(task, 'failed', { error: '任务队列已满' })
+    store.enqueue(task)
     this.report(task, 'queued')
     logger.info(`收到任务：发送给「${task.target.name}」，共 ${task.actions.length} 项`)
     this.emit()
@@ -280,35 +334,27 @@ export class Engine {
     this.emit()
   }
 
-  private report(task: TaskMessage, status: TaskStatus, error?: string): void {
-    this.deps.reportTask({
-      taskId: task.id,
-      status,
-      ...(error ? { error } : {}),
-      finishedAt: this.now()
-    })
+  private report(task: Pick<TaskMessage, 'id' | 'source'>, status: TaskStatus,
+    details: Pick<TaskReport, 'error' | 'delivery' | 'actionResults'> = {}): TaskReport {
+    const report = { taskId: task.id, status, finishedAt: this.now(), ...details }
+    if (status !== 'running' && status !== 'queued') this.deps.store.record(report)
+    this.deps.reportTask(report, task.source)
+    return report
   }
 
   private async wait(ms: number, signal: AbortSignal): Promise<void> {
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) return resolve()
-      const timer = setTimeout(resolve, ms)
-      signal.addEventListener(
-        'abort',
-        () => {
-          clearTimeout(timer)
-          resolve()
-        },
-        { once: true }
-      )
-    })
+    try {
+      await sleep(ms, undefined, { signal })
+    } catch (error) {
+      if (!signal.aborted) throw error
+    }
   }
 
   private async loop(stopSignal: AbortSignal): Promise<void> {
     while (this.running && !stopSignal.aborted) {
       let delay = this.deps.settings().engine.pollIntervalMs
       try {
-        if (this.paused) {
+        if (this.paused || this.deps.store.running) {
           await this.wait(300, stopSignal)
           continue
         }
@@ -316,14 +362,20 @@ export class Engine {
         if (item !== undefined) {
           await this.sendReply(item)
           delay = this.deps.settings().engine.afterReplyPollMs
-        } else {
-          const task = this.queue.shift()
-          if (task) {
-            await this.runTask(task)
-            delay = this.deps.settings().engine.afterReplyPollMs
-          } else {
-            delay = (await this.tickAndRetry(stopSignal)) ?? delay
+        } else if (this.deps.store.queued.length) {
+          this.taskInFlight = this.runTask(this.deps.store.begin()).finally(() => { this.taskInFlight = undefined })
+          await this.taskInFlight
+          delay = this.deps.settings().engine.afterReplyPollMs
+        } else if (this.deps.settings().engine.mode === 'auto') {
+          const cycle = new AbortController()
+          this.autoCycle = cycle
+          try {
+            delay = (await this.tickAndRetry(AbortSignal.any([stopSignal, cycle.signal]))) ?? delay
+          } finally {
+            if (this.autoCycle === cycle) this.autoCycle = undefined
           }
+        } else {
+          this.setPhase('POLLING')
         }
         if (stopSignal.aborted) return
         this.lastError = null
@@ -370,11 +422,14 @@ export class Engine {
     if (!target) throw new Error('未选择目标窗口')
 
     this.setPhase('CAPTURING')
+    const signal = this.opSignal()
     const info = await this.deps.windows.getInfo(target.hwnd)
+    if (signal.aborted) throw new AbortedError()
     if (!info) throw new Error('目标窗口已关闭或最小化')
     this.target = info
 
     const { frame, thumbnail } = await this.deps.capture(info, settings.vision.maxImageSide)
+    if (signal.aborted) throw new AbortedError()
     // 界面没有明显变化时，隔一段时间仍强制识别一次，防止变化检测漏掉小面积的新消息
     const refresh = settings.engine.idleRefreshMs
     const stale = refresh > 0 && this.now() - this.lastObservedAt >= refresh
@@ -389,7 +444,8 @@ export class Engine {
     this.setPhase('RESPONDING')
     let observation: Observation
     try {
-      observation = await this.deps.vision.observe(frame, { signal: this.opSignal() })
+      observation = await this.deps.vision.observe(frame, { signal })
+      if (signal.aborted) throw new AbortedError()
     } catch (error) {
       // 这一帧没有识别成功，下一轮必须重新识别，否则画面不变时会一直等到兜底刷新
       this.forceObserve = true
@@ -644,6 +700,7 @@ export class Engine {
         await this.openConversation(item.contact, signal)
         await this.typeIntoInput(signal, () => this.deps.input.paste(item.text, signal), progress)
       }
+      await this.deps.input.pause(500, 800, signal)
     } catch (error) {
       if (stopSignal?.aborted) throw error
       if (!progress.attempted) {
@@ -704,13 +761,13 @@ export class Engine {
         throw new Error('自动回复复核后聊天画面已变化')
       }
     }
-    return { verified: { frame, inputArea }, check }
+    return { verified: { frame, observation }, check }
   }
 
-  private async typeIntoInput(signal: AbortSignal, fill: () => Promise<void>, progress?: SendProgress, guard?: AutoReplyGuard): Promise<void> {
-    const source = guard?.verified ?? await this.freshObservation(signal).then(({ observation, frame }) => ({ frame, inputArea: observation.inputArea }))
-    if (!source.inputArea) throw new Error('未识别到消息输入框')
-    const point = normBoxToScreenPoint(source.inputArea, source.frame.screenRect, SAFE_RANGES.messageInput)
+  private async typeIntoInput(signal: AbortSignal, fill: () => Promise<void>, progress?: SendProgress, guard?: AutoReplyGuard): Promise<Observation['messages']> {
+    const { observation, frame } = guard?.verified ?? await this.freshObservation(signal)
+    if (!observation.inputArea) throw new Error('未识别到消息输入框')
+    const point = normBoxToScreenPoint(observation.inputArea, frame.screenRect, SAFE_RANGES.messageInput)
     await this.deps.input.clickAt(point, signal, guard?.check)
     await fill()
     await this.deps.input.pause(250, 400, signal)
@@ -719,7 +776,7 @@ export class Engine {
     if (progress) progress.attempted = true
     await this.deps.input.sendKeys(this.deps.settings().input.sendKeys, signal, guard?.check)
     if (progress) progress.keysReturned = true
-    await this.deps.input.pause(500, 800, signal)
+    return observation.messages
   }
 
   private afterSend(): void {
@@ -730,29 +787,49 @@ export class Engine {
 
   private async runTask(task: TaskMessage): Promise<void> {
     this.setPhase('EXECUTING')
-    this.report(task, 'running')
     const signal = this.opSignal()
+    const actionResults: NonNullable<TaskReport['actionResults']> = []
+    let status: TaskStatus = 'succeeded'
+    let errorMessage: string | undefined
     try {
-      await this.focusTarget(signal)
-      await this.openConversation(task.target.name, signal)
-      for (const action of task.actions) {
-        await this.performAction(action, signal)
-        await this.deps.input.pause(600, 1200, signal)
-      }
-      this.report(task, 'succeeded')
+      this.report(task, 'running')
+      await this.sendTaskActions(task, signal, actionResults).finally(() => this.deps.files.clean(task.id))
       logger.info(`任务完成：「${task.target.name}」`)
     } catch (error) {
-      if (isAborted(error)) {
-        this.report(task, 'cancelled', '被暂停或停止中断')
+      if (signal.aborted || isAborted(error)) {
+        status = 'cancelled'
+        errorMessage = '被暂停或停止中断'
         logger.warn(`任务被中断：「${task.target.name}」`)
       } else {
-        const message = (error as Error).message
-        this.report(task, 'failed', message)
-        logger.error(`任务失败：「${task.target.name}」${message}`)
+        status = 'failed'
+        errorMessage = (error as Error).message
+        logger.error(`任务失败：「${task.target.name}」${errorMessage}`)
       }
-    } finally {
-      this.tracker.reset(task.target.name)
-      this.afterSend()
+    }
+    this.report(task, status, status === 'succeeded'
+      ? { actionResults, delivery: actionResults.every((r) => r.delivery === 'confirmed') ? 'confirmed' : 'unconfirmed' }
+      : { actionResults, error: errorMessage })
+    this.tracker.reset(task.target.name)
+    if (this.running) this.afterSend()
+  }
+
+  private async sendTaskActions(task: TaskMessage, signal: AbortSignal, results: NonNullable<TaskReport['actionResults']>): Promise<void> {
+    await this.focusTarget(signal)
+    await this.openConversation(task.target.name, signal)
+    for (const [index, action] of task.actions.entries()) {
+      const before = await this.performAction(task.id, action, signal)
+      await sleep(800, undefined, { signal })
+      this.cached = null
+      let delivery: Delivery = 'unconfirmed'
+      try {
+        const after = await this.freshObservation(signal)
+        if (signal.aborted) throw new AbortedError()
+        delivery = actionDelivery(action, before, after.observation.messages)
+      } catch (error) {
+        if (signal.aborted || isAborted(error)) throw error
+        logger.warn(`任务 ${task.id} 第 ${index + 1} 项送达未确认：${(error as Error).message}`)
+      }
+      results.push({ index, delivery })
     }
   }
 
@@ -780,11 +857,14 @@ export class Engine {
     }
   }
 
-  private async performAction(action: TaskAction, signal: AbortSignal): Promise<void> {
+  private async performAction(id: string, action: TaskAction, signal: AbortSignal): Promise<Observation['messages']> {
     if (action.type === 'text') {
-      await this.typeIntoInput(signal, () => this.deps.input.paste(action.text, signal))
+      return this.typeIntoInput(signal, () => this.deps.input.paste(action.text, signal))
     } else {
-      await this.typeIntoInput(signal, () => this.deps.input.pasteImage(action.path, signal))
+      const path = await this.deps.files.resolve(id, action, signal)
+      return this.typeIntoInput(signal, () => action.type === 'file'
+        ? this.deps.input.pasteFile(path, signal)
+        : this.deps.input.pasteImage(path, signal))
     }
   }
 }

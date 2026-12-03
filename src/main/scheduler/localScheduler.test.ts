@@ -76,6 +76,16 @@ test('周期任务未到点不触发，且下一次时间已计算', () => {
   )
 })
 
+test('提交时同步回放终态会更新定时任务的最后结果', () => {
+  const now = Date.now()
+  withScheduler(() => now, (scheduler) => {
+    scheduler.save(draft({ runAt: now }))
+    scheduler.start({ submit: (task) => scheduler.report({ taskId: task.id, status: 'succeeded', finishedAt: now }) })
+    scheduler.stop()
+    assert.equal(scheduler.list()[0].lastStatus, 'succeeded')
+  })
+})
+
 test('任务保存在文件里，重新创建调度器后仍在', () => {
   const now = new Date(2026, 9, 20, 10, 0).getTime()
   withScheduler(
@@ -97,4 +107,14 @@ test('删除任务', () => {
       assert.equal(s.list().length, 0)
     }
   )
+})
+
+test('定时任务保存并加载与远程任务相同的附件动作', () => {
+  withScheduler(Date.now, (scheduler, file) => {
+    const actions: ScheduledTask['actions'] = [
+      { type: 'image', data: 'YQ==' }, { type: 'file', url: 'https://example.com/a', name: 'a.txt' }
+    ]
+    scheduler.save(draft({ runAt: Date.now(), actions }))
+    assert.deepEqual(new LocalScheduler(file).list()[0].actions, actions)
+  })
 })
