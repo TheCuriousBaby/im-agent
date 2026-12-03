@@ -27,7 +27,7 @@ import { logger } from '../logger'
 import type { ReplyBrain } from '../brain/replyBrain'
 import type { ProfileExtractor } from '../profile/profileExtractor'
 import type { ProfileStore } from '../profile/profileStore'
-import type { VisionProvider } from '../vision/vlmVision'
+import type { ObserveOptions, VisionProvider } from '../vision/vlmVision'
 import { MessageTracker, messageKey, normalizeTitle } from './messageTracker'
 import { pickSearchResult, titleMatches } from './titleMatch'
 
@@ -120,17 +120,13 @@ function replyAnchor(messages: Observation['messages']): string[] {
   return last?.role === 'peer' && last.text.trim() ? recent.map(messageKey) : []
 }
 
-function actionDelivery(action: TaskAction, before: Observation['messages'], after: Observation['messages']): Delivery {
-  if (action.type === 'text') {
-    const last = after.at(-1)
-    const normalize = (text: string): string => text.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
-    const observed = normalize(last?.text ?? '')
-    const sent = normalize(action.text)
-    return last?.role === 'self' && observed && sent && (observed.includes(sent) || sent.includes(observed))
-      ? 'confirmed' : 'unconfirmed'
-  }
-  const selfCount = (messages: Observation['messages']): number => messages.filter((m) => m.role === 'self').length
-  return selfCount(after) === selfCount(before) + 1 ? 'confirmed' : 'unconfirmed'
+export function actionDelivery(action: TaskAction, message: Observation['messages'][number] | undefined): Delivery {
+  if (message?.role !== 'self') return 'unconfirmed'
+  if (action.type !== 'text') return 'confirmed'
+  const normalize = (text: string): string => text.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+  const observed = normalize(message.text)
+  const sent = normalize(action.text)
+  return observed && sent && (observed.includes(sent) || sent.includes(observed)) ? 'confirmed' : 'unconfirmed'
 }
 
 export class Engine {
@@ -653,7 +649,7 @@ export class Engine {
   }
 
   // 取一份足够新的识别结果；窗口尺寸变化或结果过旧时重新截图识别
-  private async freshObservation(signal: AbortSignal, expectSearchResults = false): Promise<CachedObservation> {
+  private async freshObservation(signal: AbortSignal, options: Omit<ObserveOptions, 'signal'> = {}): Promise<CachedObservation> {
     const target = this.target
     if (!target) throw new Error('未选择目标窗口')
     const info = await this.deps.windows.getInfo(target.hwnd)
@@ -667,11 +663,12 @@ export class Engine {
       Math.abs(cached.frame.screenRect.height - info.rect.height) <= 2 &&
       Math.abs(cached.frame.screenRect.x - info.rect.x) <= 2 &&
       Math.abs(cached.frame.screenRect.y - info.rect.y) <= 2
-    if (cached && sameSize && !expectSearchResults && this.now() - cached.at < OBSERVATION_MAX_AGE_MS) {
+    if (cached && sameSize && !options.expectSearchResults && this.now() - cached.at < OBSERVATION_MAX_AGE_MS) {
       return cached
     }
-    const { frame, thumbnail } = await this.deps.capture(info, this.deps.settings().vision.maxImageSide)
-    const observation = await this.deps.vision.observe(frame, { signal, expectSearchResults })
+    const maxImageSide = this.deps.settings().vision.maxImageSide
+    const { frame, thumbnail } = await this.deps.capture(info, options.lean ? Math.min(maxImageSide, 960) : maxImageSide)
+    const observation = await this.deps.vision.observe(frame, { signal, ...options })
     this.cached = { observation, frame, thumbnail, at: this.now() }
     return this.cached
   }
@@ -694,11 +691,11 @@ export class Engine {
         await this.typeIntoInput(signal, () => this.deps.input.paste(item.text, signal, async () => {
           await check()
           pasteAttempted = true
-        }), progress, { verified, check })
+        }), verified, progress, check)
       } else {
         await this.focusTarget(signal)
         await this.openConversation(item.contact, signal)
-        await this.typeIntoInput(signal, () => this.deps.input.paste(item.text, signal), progress)
+        await this.typeIntoInput(signal, () => this.deps.input.paste(item.text, signal), await this.freshObservation(signal), progress)
       }
       await this.deps.input.pause(500, 800, signal)
     } catch (error) {
@@ -764,19 +761,20 @@ export class Engine {
     return { verified: { frame, observation }, check }
   }
 
-  private async typeIntoInput(signal: AbortSignal, fill: () => Promise<void>, progress?: SendProgress, guard?: AutoReplyGuard): Promise<Observation['messages']> {
-    const { observation, frame } = guard?.verified ?? await this.freshObservation(signal)
+  private async typeIntoInput(
+    signal: AbortSignal, fill: () => Promise<void>, { observation, frame }: Pick<CachedObservation, 'frame' | 'observation'>,
+    progress?: SendProgress, check?: () => Promise<void>
+  ): Promise<void> {
     if (!observation.inputArea) throw new Error('未识别到消息输入框')
     const point = normBoxToScreenPoint(observation.inputArea, frame.screenRect, SAFE_RANGES.messageInput)
-    await this.deps.input.clickAt(point, signal, guard?.check)
+    await this.deps.input.clickAt(point, signal, check)
     await fill()
     await this.deps.input.pause(250, 400, signal)
-    if (guard) await guard.check()
+    if (check) await check()
     if (signal.aborted) throw new AbortedError()
     if (progress) progress.attempted = true
-    await this.deps.input.sendKeys(this.deps.settings().input.sendKeys, signal, guard?.check)
+    await this.deps.input.sendKeys(this.deps.settings().input.sendKeys, signal, check)
     if (progress) progress.keysReturned = true
-    return observation.messages
   }
 
   private afterSend(): void {
@@ -806,6 +804,7 @@ export class Engine {
         logger.error(`任务失败：「${task.target.name}」${errorMessage}`)
       }
     }
+    this.cached = null
     this.report(task, status, status === 'succeeded'
       ? { actionResults, delivery: actionResults.every((r) => r.delivery === 'confirmed') ? 'confirmed' : 'unconfirmed' }
       : { actionResults, error: errorMessage })
@@ -815,27 +814,31 @@ export class Engine {
 
   private async sendTaskActions(task: TaskMessage, signal: AbortSignal, results: NonNullable<TaskReport['actionResults']>): Promise<void> {
     await this.focusTarget(signal)
-    await this.openConversation(task.target.name, signal)
+    const opened = await this.openConversation(task.target.name, signal, { lean: true })
     for (const [index, action] of task.actions.entries()) {
-      const before = await this.performAction(task.id, action, signal)
-      await sleep(800, undefined, { signal })
-      this.cached = null
-      let delivery: Delivery = 'unconfirmed'
-      try {
-        const after = await this.freshObservation(signal)
-        if (signal.aborted) throw new AbortedError()
-        delivery = actionDelivery(action, before, after.observation.messages)
-      } catch (error) {
-        if (signal.aborted || isAborted(error)) throw error
-        logger.warn(`任务 ${task.id} 第 ${index + 1} 项送达未确认：${(error as Error).message}`)
-      }
-      results.push({ index, delivery })
+      await this.performAction(task.id, action, signal, opened)
+      results.push({ index, delivery: 'unconfirmed' })
+    }
+    await sleep(800, undefined, { signal })
+    this.cached = null
+    let after: CachedObservation
+    try {
+      after = await this.freshObservation(signal, { lean: true })
+      if (signal.aborted) throw new AbortedError()
+    } catch (error) {
+      if (signal.aborted || isAborted(error)) throw error
+      logger.warn(`任务 ${task.id} 送达未确认：${(error as Error).message}`)
+      return
+    }
+    const messages = after.observation.messages.filter((message) => message.role === 'self').slice(-task.actions.length)
+    for (const result of results) {
+      result.delivery = actionDelivery(task.actions[result.index], messages[result.index])
     }
   }
 
-  private async openConversation(name: string, signal: AbortSignal): Promise<void> {
-    const current = await this.freshObservation(signal)
-    if (titleMatches(current.observation.conversationTitle, name)) return
+  private async openConversation(name: string, signal: AbortSignal, options: Pick<ObserveOptions, 'lean'> = {}): Promise<CachedObservation> {
+    const current = await this.freshObservation(signal, options)
+    if (titleMatches(current.observation.conversationTitle, name)) return current
 
     const searchBar = current.observation.searchBar
     if (!searchBar) throw new Error('未识别到搜索框')
@@ -844,27 +847,32 @@ export class Engine {
     await this.deps.input.paste(name, signal)
     await this.deps.input.pause(900, 1300, signal)
 
-    const searched = await this.freshObservation(signal, true)
-    const match = pickSearchResult(searched.observation.searchResults, name)
-    if (!match) throw new Error(`搜索结果中没有找到「${name}」`)
-    await this.deps.input.clickAt(normBoxToScreenPoint(match.box, searched.frame.screenRect, SAFE_RANGES.searchResult), signal)
+    if (options.lean) {
+      await this.deps.input.sendKeys('enter', signal)
+    } else {
+      const searched = await this.freshObservation(signal, { expectSearchResults: true })
+      const match = pickSearchResult(searched.observation.searchResults, name)
+      if (!match) throw new Error(`搜索结果中没有找到「${name}」`)
+      await this.deps.input.clickAt(normBoxToScreenPoint(match.box, searched.frame.screenRect, SAFE_RANGES.searchResult), signal)
+    }
     await this.deps.input.pause(900, 1300, signal)
 
     this.cached = null
-    const opened = await this.freshObservation(signal)
+    const opened = await this.freshObservation(signal, options)
     if (!titleMatches(opened.observation.conversationTitle, name)) {
       throw new Error(`打开会话后校验失败，当前会话为「${opened.observation.conversationTitle || '未知'}」`)
     }
+    return opened
   }
 
-  private async performAction(id: string, action: TaskAction, signal: AbortSignal): Promise<Observation['messages']> {
+  private async performAction(id: string, action: TaskAction, signal: AbortSignal, opened: CachedObservation): Promise<void> {
     if (action.type === 'text') {
-      return this.typeIntoInput(signal, () => this.deps.input.paste(action.text, signal))
+      return this.typeIntoInput(signal, () => this.deps.input.paste(action.text, signal), opened)
     } else {
       const path = await this.deps.files.resolve(id, action, signal)
       return this.typeIntoInput(signal, () => action.type === 'file'
         ? this.deps.input.pasteFile(path, signal)
-        : this.deps.input.pasteImage(path, signal))
+        : this.deps.input.pasteImage(path, signal), opened)
     }
   }
 }

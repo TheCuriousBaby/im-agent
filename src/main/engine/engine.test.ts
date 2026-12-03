@@ -19,7 +19,9 @@ import type { CapturedFrame } from '../capture/screenshot'
 import type { InputBackend } from '../executor/inputBackend'
 import { InputController } from '../executor/inputController'
 import { THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH } from '../capture/frameDiff'
-import { Engine } from './engine'
+import { actionDelivery, Engine } from './engine'
+import { logger } from '../logger'
+import type { ObserveOptions } from '../vision/vlmVision'
 import { TaskStore } from '../scheduler/taskStore'
 import { TaskFiles } from '../executor/taskFiles'
 
@@ -88,6 +90,7 @@ interface Harness {
   decideCalls: number
   visionCalls: number
   captureCalls: number
+  captureSides: number[]
   ingestCalls: number
   reportSources: string[]
   settings: Settings
@@ -103,10 +106,6 @@ function makeThumbnail(flip: boolean, listVersion: number, chatVersion: number):
   if (listVersion % 2 === 1) paint(0, 56, 10, 110, 30)
   if (chatVersion % 2 === 1) paint(80, 140, 5, 55, 30)
   return data
-}
-
-interface VisionCall {
-  expectSearchResults: boolean
 }
 
 function harness(
@@ -126,7 +125,7 @@ function harness(
     getForeground?: () => TargetWindow | null
     sendKeys?: Settings['input']['sendKeys']
     decideFn?: (input: ReplyInput) => ReplyDecision
-    visionFn?: (call: VisionCall, index: number) => Observation
+    visionFn?: (call: ObserveOptions, index: number) => Observation
   } = {}
 ): Harness {
   const settings: Settings = SettingsSchema.parse({})
@@ -160,14 +159,16 @@ function harness(
     decideCalls: 0,
     visionCalls: 0,
     captureCalls: 0,
+    captureSides: [],
     ingestCalls: 0,
     reportSources: [],
     settings
   }
 
   let frameNo = 0
-  const capture = async (): Promise<CapturedFrame> => {
+  const capture = async (_target: TargetWindow, maxImageSide: number): Promise<CapturedFrame> => {
     state.captureCalls++
+    state.captureSides.push(maxImageSide)
     frameNo++
     return {
       frame: {
@@ -199,7 +200,7 @@ function harness(
         state.visionCalls++
         if (callIndex < (options.failVisionTimes ?? 0)) throw new Error('模型输出无法解析')
         if (options.visionFn) {
-          return options.visionFn({ expectSearchResults: observeOptions?.expectSearchResults === true }, callIndex)
+          return options.visionFn(observeOptions ?? {}, callIndex)
         }
         return observations[Math.min(callIndex, observations.length - 1)]
       }
@@ -267,14 +268,16 @@ test('识别期间切换纯执行模式后结束自动回复周期', async (t) =
   assert.deepEqual([h.visionCalls, h.decideCalls, h.ingestCalls], [2, 0, 0])
 })
 
-test('执行模式依序发送三种动作，逐项确认并向重复提交方回放终态', async (t) => {
+test('执行模式依序发送三种动作，最后统一确认并向重复提交方回放终态', async (t) => {
   const dir = userData()
-  const history = [msg('self', '通 知：ＡＢＣ')]
-  const h = harness([
-    observation('Bob', []), observation('Bob', history),
-    observation('Bob', [...history, msg('self', '图片')]),
-    observation('Bob', [...history, msg('self', '图片')])
-  ], { mode: 'executor', dir })
+  const messages = [msg('self', '旧消息'), msg('self', '通 知：ＡＢＣ'), msg('peer', '收到'),
+    msg('self', '[图片]'), msg('self', '[文件]'), msg('system', '12:00')]
+  const sendsAtObservation: number[] = []
+  const h = harness([], { mode: 'executor', dir, visionFn: (options, index) => {
+    assert.equal(options.lean, true)
+    sendsAtObservation.push(h.backend.calls.filter((key) => key === 'key:enter').length)
+    return observation('Bob', index === 0 ? [] : messages)
+  } })
   t.after(() => { h.engine.stop() })
   const original = task('Bob', ['abc'])
   original.source = 'remote-ws'
@@ -288,9 +291,10 @@ test('执行模式依序发送三种动作，逐项确认并向重复提交方�
   await waitFor(() => h.reports.some((r) => r.status === 'succeeded'), 6500)
   const completed = h.reports.at(-1)!
   assert.deepEqual(completed.actionResults, [
-    { index: 0, delivery: 'confirmed' }, { index: 1, delivery: 'confirmed' }, { index: 2, delivery: 'unconfirmed' }
+    { index: 0, delivery: 'confirmed' }, { index: 1, delivery: 'confirmed' }, { index: 2, delivery: 'confirmed' }
   ])
-  assert.equal(completed.delivery, 'unconfirmed')
+  assert.equal(completed.delivery, 'confirmed')
+  assert.deepEqual(sendsAtObservation, [0, 3])
   assert.deepEqual(h.clipboardWrites.filter(Boolean), [
     'abc', 'image:' + join(dir, 'task-files', original.id, 'image.png'),
     'file:' + join(dir, 'task-files', original.id, '文档.txt')
@@ -328,14 +332,11 @@ test('重启恢复排队任务并回报中断任务，执行后可再次读取�
   assert.deepEqual(restarted.engine.submitTask(interrupted), h.reports[0])
 })
 
-test('群聊文件以新增一条本人消息确认，确认观察失败的文字保留为未确认', async (t) => {
-  const h = harness([], {
-    mode: 'executor',
-    visionFn: (_call, i) => {
-      if (i === 2) throw new Error('识别失败')
-      return observation('项目群', i === 0 ? [] : [msg('self', '文件')], { isGroup: true })
-    }
-  })
+test('群聊任务中缺少对应己方消息的动作记为未确认', async (t) => {
+  const h = harness([
+    observation('项目群', [], { isGroup: true }),
+    observation('项目群', [msg('self', '附件'), msg('peer', '收件确认')], { isGroup: true })
+  ], { mode: 'executor' })
   const job = task('项目群', ['收件确认'])
   job.target.chatType = 'group'
   job.actions.unshift({ type: 'file', data: 'YQ==' })
@@ -346,7 +347,51 @@ test('群聊文件以新增一条本人消息确认，确认观察失败的文�
   assert.deepEqual(h.reports.at(-1)?.actionResults, [
     { index: 0, delivery: 'confirmed' }, { index: 1, delivery: 'unconfirmed' }
   ])
+  assert.equal(h.reports.at(-1)?.delivery, 'unconfirmed')
   assert.equal(h.backend.calls.filter((k) => k === 'key:enter').length, 2)
+})
+
+test('文字送达按归一化后的双向包含匹配，附件按对应己方消息确认', () => {
+  const text = { type: 'text', text: 'Ａ b C' } as const
+  for (const observed of [' abc ', 'A B', '【abc】']) {
+    assert.equal(actionDelivery(text, msg('self', observed)), 'confirmed')
+  }
+  for (const observed of [msg('self', '其他'), msg('self', ' '), msg('peer', 'abc'), undefined]) {
+    assert.equal(actionDelivery(text, observed), 'unconfirmed')
+  }
+  for (const type of ['file', 'image'] as const) {
+    assert.equal(actionDelivery({ type }, msg('self', '')), 'confirmed')
+    assert.equal(actionDelivery({ type }, undefined), 'unconfirmed')
+  }
+})
+
+test('最终识别失败时整批记为未确认，只记一条警告', async (t) => {
+  const warn = t.mock.method(logger, 'warn')
+  const h = harness([], { mode: 'executor', visionFn: (_options, index) => {
+    if (index > 0) throw new Error('识别失败')
+    return observation('Bob', [])
+  } })
+  h.engine.submitTask(task('Bob', ['一', '二']))
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await h.engine.taskCompletion
+  const report = h.reports.at(-1)
+  assert.equal(report?.status, 'succeeded')
+  assert.equal(report.delivery, 'unconfirmed')
+  assert.deepEqual(report.actionResults, [{ index: 0, delivery: 'unconfirmed' }, { index: 1, delivery: 'unconfirmed' }])
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [['任务 task-1 送达未确认：识别失败']])
+})
+
+test('最终识别被中断时任务回报取消', async (t) => {
+  const h = harness([], { mode: 'executor', visionFn: (_options, index) => {
+    if (index === 1) h.engine.pause()
+    return observation('Bob', [msg('self', '已发')])
+  } })
+  h.engine.submitTask(task('Bob', ['已发']))
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await h.engine.taskCompletion
+  assert.equal(h.reports.at(-1)?.status, 'cancelled')
 })
 
 test('附件发送失败或被停止后清理临时文件并保存终态', async (t) => {
@@ -524,48 +569,64 @@ test('最后一条是自己发的消息时不回复', async () => {
   assert.equal(h.decideCalls, 0)
 })
 
-test('任务：搜索联系人、校验会话后发送内容并回报成功', async () => {
-  const h = harness([
-    observation('Alice', [msg('peer', '你好')]),
-    observation('Alice', [msg('peer', '你好')], { searchResults: [{ title: 'Bob', box: box(0, 100, 280, 160) }] }),
-    observation('Bob', [])
-  ])
-  h.engine.start(TARGET)
+test('任务用 Enter 打开首项，核对标题后按配置发送，只做三次精简识别', async (t) => {
+  const calls: ObserveOptions[] = []
+  const h = harness([], { mode: 'executor', sendKeys: 'ctrl-enter', visionFn: (options, index) => {
+    calls.push(options)
+    return observation(index === 0 ? 'Alice' : 'Bob', index === 2 ? [msg('self', '你好，Bob')] : [])
+  } })
+  h.settings.vision.maxImageSide = 1440
   h.engine.submitTask(task('Bob', ['你好，Bob']))
-  await waitFor(() => h.reports.some((r) => r.status === 'succeeded'))
-  h.engine.stop()
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await h.engine.taskCompletion
   assert.deepEqual(
     h.reports.map((r) => r.status),
     ['queued', 'running', 'succeeded']
   )
-  assert.ok(h.clipboardWrites.includes('Bob'))
-  assert.ok(h.clipboardWrites.includes('你好，Bob'))
-  assert.ok(h.backend.calls.includes('key:control+a'))
-  assert.ok(h.backend.calls.includes('key:enter'))
+  assert.equal(h.reports.at(-1)?.delivery, 'confirmed')
+  assert.deepEqual(calls.map((call) => [call.lean, call.expectSearchResults]), Array(3).fill([true, undefined]))
+  assert.deepEqual(h.captureSides, [960, 960, 960])
+  assert.deepEqual(h.clipboardWrites.filter(Boolean), ['Bob', '你好，Bob'])
+  assert.deepEqual(h.backend.calls.filter((call) => call.startsWith('key:')), [
+    'key:control+a', 'key:backspace', 'key:control+v', 'key:enter', 'key:control+v', 'key:control+enter'
+  ])
 })
 
-test('任务：当前就在目标会话时不再搜索', async () => {
-  const h = harness([observation('Bob', [msg('peer', '早')])])
-  h.engine.start(TARGET)
+test('自动模式中的任务使用精简识别，当前标题匹配直接发送，结束后恢复完整识别', async (t) => {
+  const calls: ObserveOptions[] = []
+  const h = harness([], { visionFn: (options) => {
+    calls.push(options)
+    return observation('Bob', [msg('peer', '早')])
+  } })
+  h.settings.vision.maxImageSide = 800
   h.engine.submitTask(task('Bob', ['提醒一下']))
-  await waitFor(() => h.reports.some((r) => r.status === 'succeeded'))
-  h.engine.stop()
-  assert.ok(!h.clipboardWrites.includes('Bob'))
-  assert.ok(h.clipboardWrites.includes('提醒一下'))
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await h.engine.taskCompletion
+  assert.equal(h.reports.at(-1)?.status, 'succeeded')
+  assert.deepEqual(h.captureSides, [800, 800])
+  assert.deepEqual(h.clipboardWrites.filter(Boolean), ['提醒一下'])
+  h.settings.vision.maxImageSide = 1600
+  await waitFor(() => calls.length >= 3)
+  assert.deepEqual(calls.slice(0, 3).map((call) => call.lean), [true, true, undefined])
+  assert.equal(h.captureSides[2], 1600)
 })
 
-test('任务：搜索结果里没有目标时失败并说明原因', async () => {
+test('任务打开首项后标题不匹配，回报校验失败并停止发送', async (t) => {
   const h = harness([
     observation('Alice', [msg('peer', '你好')]),
-    observation('Alice', [msg('peer', '你好')], { searchResults: [{ title: '别的人', box: box(0, 100, 280, 160) }] })
-  ])
-  h.engine.start(TARGET)
+    observation('别的人', [])
+  ], { mode: 'executor' })
   h.engine.submitTask(task('Bob', ['你好']))
-  await waitFor(() => h.reports.some((r) => r.status === 'failed'))
-  h.engine.stop()
-  const failed = h.reports.find((r) => r.status === 'failed')
-  assert.match(failed?.error ?? '', /没有找到/)
-  assert.ok(!h.backend.calls.includes('key:enter'))
+  h.engine.start(TARGET)
+  t.after(() => { h.engine.stop() })
+  await h.engine.taskCompletion
+  assert.equal(h.reports.at(-1)?.status, 'failed')
+  assert.equal(h.reports.at(-1)?.error, '打开会话后校验失败，当前会话为「别的人」')
+  assert.deepEqual(h.clipboardWrites.filter(Boolean), ['Bob'])
+  assert.equal(h.backend.calls.filter((call) => call === 'key:enter').length, 1)
+  assert.equal(h.visionCalls, 2)
 })
 
 test('暂停期间不执行任务，恢复后继续', async () => {
